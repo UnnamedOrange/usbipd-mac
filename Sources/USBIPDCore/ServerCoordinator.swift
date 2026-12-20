@@ -422,7 +422,7 @@ public class ServerCoordinator: USBIPServer {
             let connectionState = USBIPConnectionState()
             
             // Set up data handler for the connection with concurrent processing
-            connection.onDataReceived = { [weak self] data in
+            let processFrame: (Data) -> Void = { [weak self] data in
                 guard let self = self else { return }
                 
                 self.logger.debug("Received data from client", context: [
@@ -445,8 +445,7 @@ public class ServerCoordinator: USBIPServer {
                 // Increment active request count
                 self.activeRequests.incrementActiveRequests(for: connection.id)
                 
-                // Process request concurrently
-                self.requestProcessingQueue.async {
+                let work = DispatchWorkItem {
                     defer {
                         // Always decrement active request count when done
                         self.activeRequests.decrementActiveRequests(for: connection.id)
@@ -494,6 +493,24 @@ public class ServerCoordinator: USBIPServer {
                             try? connection.close()
                         }
                     }
+                }
+                // Finish IMPORT before framing any subsequent bytes as URBs.
+                // Transfers remain concurrent so a pending read cannot block a write.
+                if case .handshake = connectionState.phase {
+                    work.perform()
+                } else {
+                    self.requestProcessingQueue.async(execute: work)
+                }
+            }
+
+            connection.onDataReceived = { [weak self] bytes in
+                guard let self = self else { return }
+                do {
+                    try connectionState.receive(bytes, maxBufferSize: self.config.maxUSBBufferSize,
+                                                deliver: processFrame)
+                } catch {
+                    self.onError?(error)
+                    try? connection.close()
                 }
             }
             

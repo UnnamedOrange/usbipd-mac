@@ -43,6 +43,43 @@ public final class USBIPConnectionState {
         return _phase
     }
 
+    // Only the connection's serial receive callback touches this buffer.
+    // A TCP read may contain part of one request or several complete requests.
+    private var pending = Data()
+
+    func receive(_ bytes: Data, maxBufferSize: UInt32, deliver: (Data) -> Void) throws {
+        pending.append(bytes)
+        while !pending.isEmpty {
+            let size: Int
+            switch phase {
+            case .handshake:
+                guard pending.count >= 8 else { return }
+                let header = try USBIPHeader.decode(from: Data(pending.prefix(8)))
+                size = header.command == .requestDeviceImport ? 40 : 8
+            case .attached:
+                let prefix = USBIPProtocol.commandMessagePrefixSize
+                guard pending.count >= prefix else { return }
+                let header = Data(pending.prefix(prefix))
+                if try USBIPBasicHeader.decode(from: header).command == .submit {
+                    let request = try USBIPSubmitRequest.decode(from: header)
+                    let count = request.numberOfPackets == UInt32.max ? 0 : request.numberOfPackets
+                    let payload = request.direction == 0 ? request.transferBufferLength : 0
+                    guard payload <= maxBufferSize, count <= 1024 else {
+                        throw USBIPProtocolError.invalidDataLength
+                    }
+                    // Only OUT carries request data. Each ISO descriptor adds 16 bytes.
+                    size = prefix + Int(payload) + 16 * Int(count)
+                } else {
+                    size = prefix
+                }
+            }
+            guard pending.count >= size else { return }
+            let frame = Data(pending.prefix(size))
+            pending.removeFirst(size)
+            deliver(frame)
+        }
+    }
+
     /// Called once OP_REP_IMPORT has been sent successfully.
     public func markAttached(busID: String) {
         lock.lock(); defer { lock.unlock() }

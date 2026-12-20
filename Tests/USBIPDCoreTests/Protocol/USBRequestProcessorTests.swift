@@ -183,6 +183,28 @@ final class USBRequestProcessorTests: XCTestCase {
         XCTAssertEqual(response.actualLength, 512)
     }
     
+    func testFramingSplitImportAndCoalescedWindowsRequests() throws {
+        let state = USBIPConnectionState()
+        let attach = try DeviceImportRequest(busID: "0-1").encode()
+        let input = try createUSBSubmitRequestData(direction: 1, endpoint: 4, numberOfPackets: .max)
+        let output = try createUSBSubmitRequestData(direction: 0, endpoint: 3, bufferLength: 3,
+                                                    numberOfPackets: .max, transferBuffer: Data([1, 2, 3]))
+        let unlink = try createUSBUnlinkRequestData()
+        var frames: [Data] = []
+        func feed(_ bytes: Data) throws {
+            try state.receive(bytes, maxBufferSize: 1024) { frame in
+                frames.append(frame)
+                if frame == attach { state.markAttached(busID: "0-1") }
+            }
+        }
+        try feed(attach.prefix(3))
+        XCTAssertTrue(frames.isEmpty)
+        try feed(attach.dropFirst(3) + input + output.dropLast())
+        XCTAssertEqual(frames, [attach, input])
+        try feed(output.suffix(1) + unlink + unlink)
+        XCTAssertEqual(frames, [attach, input, output, unlink, unlink])
+    }
+
     func testWindowsNonIsoPacketMarkerUsesBulkAndSurvivesReply() async throws {
         let payload = Data([1, 2, 3])
         mockDeviceCommunicator.setBulkTransferResponse(payload)
