@@ -62,16 +62,16 @@ public final class IOKitUSBInterface: @unchecked Sendable {
     /// IOKit USB device interface reference  
     private var deviceInterface: USBDeviceHandle?
     
-    /// IOKit USB interface references keyed by endpoint
-    private var interfaceRefs: [UInt8: USBInterfaceHandle] = [:]
+    /// Retain each opened interface once, even if it has several pipes.
+    private var interfaceRefs: [USBInterfaceHandle] = []
 
-    /// Endpoint address -> (IOKit pipe reference, USB transfer type).
+    /// Pipe references are local to an interface, not unique within a device.
     ///
     /// IOKit addresses pipes by a 1-based index into the interface, which is not the
     /// endpoint number. The two coincide on simple devices and diverge as soon as an
     /// interface has gaps or more than a couple of endpoints, so deriving one from the
     /// other was only ever going to work by accident.
-    private var pipesByEndpoint: [UInt8: (pipeRef: UInt8, transferType: UInt8)] = [:]
+    private var pipesByEndpoint: [UInt8: (interface: USBInterfaceHandle, pipeRef: UInt8, transferType: UInt8)] = [:]
     
     /// Track interface open state
     private var isOpen: Bool = false
@@ -155,10 +155,11 @@ public final class IOKitUSBInterface: @unchecked Sendable {
         
         return try executeIOKitOperation(operation: "close interface") {
             // Close all interface references
-            for (endpoint, interface) in self.interfaceRefs {
+            self.pipesByEndpoint.removeAll()
+            for interface in self.interfaceRefs {
                 let result = interface.vtable.USBInterfaceClose(interface)
                 if result != kIOReturnSuccess {
-                    self.logger.warning("Failed to close interface endpoint \(endpoint): \(result)")
+                    self.logger.warning("Failed to close interface: \(result)")
                 }
                 // Release the interface
                 _ = interface.vtable.Release(interface)
@@ -427,26 +428,21 @@ public final class IOKitUSBInterface: @unchecked Sendable {
             _ = ioKit.objectRelease(interfaceIterator)
         }
         
-        // Find and open the specific interface we need
-        var currentInterfaceNum: UInt8 = 0
-        var interfaceService = ioKit.iteratorNext(interfaceIterator)
-        
-        while interfaceService != 0 {
-            defer {
-                _ = ioKit.objectRelease(interfaceService)
-                interfaceService = ioKit.iteratorNext(interfaceIterator)
+        // USB/IP imports the whole device. A composite device can put ADB on
+        // another interface, with the same pipe indices as the first one.
+        while true {
+            let service = ioKit.iteratorNext(interfaceIterator)
+            guard service != 0 else { break }
+            defer { _ = ioKit.objectRelease(service) }
+            do {
+                try openSpecificInterface(service)
+            } catch {
+                logger.warning("Skipping unavailable USB interface: \(error)")
             }
-            
-            // Check if this is the interface we want
-            if currentInterfaceNum == interfaceNumber {
-                try openSpecificInterface(interfaceService)
-                return
-            }
-            
-            currentInterfaceNum += 1
         }
-        
-        throw IOKitError.interfaceCreationFailed("Interface \(interfaceNumber) not found", kIOReturnNotFound)
+        guard !interfaceRefs.isEmpty else {
+            throw IOKitError.interfaceCreationFailed("No accessible USB interface", kIOReturnNotFound)
+        }
     }
     
     private func openSpecificInterface(_ interfaceService: io_service_t) throws {
@@ -495,8 +491,7 @@ public final class IOKitUSBInterface: @unchecked Sendable {
             throw IOKitError.operationFailed("USBInterfaceOpen", openResult)
         }
         
-        interfaceRefs[0] = interface
-        logger.debug("Successfully opened USB interface \(interfaceNumber)")
+        interfaceRefs.append(interface)
 
         discoverPipes(on: interface)
     }
@@ -509,8 +504,6 @@ public final class IOKitUSBInterface: @unchecked Sendable {
     /// with a non-zero bInterval, which is common: a J-Link reports bInterval 1 on both
     /// of its bulk pipes.
     private func discoverPipes(on interface: USBInterfaceHandle) {
-        pipesByEndpoint.removeAll()
-
         var endpointCount: UInt8 = 0
         let countResult = interface.vtable.GetNumEndpoints(interface, &endpointCount)
         guard countResult == kIOReturnSuccess else {
@@ -537,7 +530,7 @@ public final class IOKitUSBInterface: @unchecked Sendable {
 
             // Direction 1 is IN, which USB encodes as bit 7 of the endpoint address.
             let address = direction == 1 ? (number | 0x80) : number
-            pipesByEndpoint[address] = (pipeRef: pipeRef, transferType: transferType)
+            pipesByEndpoint[address] = (interface: interface, pipeRef: pipeRef, transferType: transferType)
 
             logger.debug("""
                 Pipe \(pipeRef): endpoint 0x\(String(address, radix: 16)), \
@@ -558,7 +551,6 @@ public final class IOKitUSBInterface: @unchecked Sendable {
         return pipesByEndpoint[endpoint]?.transferType
     }
     
-    // Note: openSpecificInterface method removed - will be implemented in task 4 when we add transfer execution
     
     private func performControlTransfer(
         endpoint: UInt8,
@@ -691,18 +683,12 @@ public final class IOKitUSBInterface: @unchecked Sendable {
         
         // Check if this is an IN or OUT transfer based on endpoint direction
         let isInTransfer = (endpoint & 0x80) != 0
-        guard let pipeRef = pipeReference(for: endpoint) else {
+        guard let (interface, pipeRef, _) = pipesByEndpoint[endpoint] else {
             logger.error("No pipe for endpoint 0x\(String(endpoint, radix: 16))")
             throw USBRequestError.invalidParameters
         }
         
         logger.debug("Bulk transfer: endpoint=0x\(String(endpoint, radix: 16)), direction=\(isInTransfer ? "IN" : "OUT"), bufferLength=\(bufferLength)")
-        
-        // Get interface reference (using endpoint 0 for now, will be enhanced with proper endpoint discovery)
-        guard let interface = interfaceRefs[0] else {
-            logger.error("No interface reference available for bulk transfer")
-            throw USBRequestError.deviceNotAvailable
-        }
         
         let startTime = Date().timeIntervalSince1970
         var actualLength: UInt32 = 0
@@ -801,18 +787,12 @@ public final class IOKitUSBInterface: @unchecked Sendable {
         
         // Check if this is an IN or OUT transfer based on endpoint direction
         let isInTransfer = (endpoint & 0x80) != 0
-        guard let pipeRef = pipeReference(for: endpoint) else {
+        guard let (interface, pipeRef, _) = pipesByEndpoint[endpoint] else {
             logger.error("No pipe for endpoint 0x\(String(endpoint, radix: 16))")
             throw USBRequestError.invalidParameters
         }
         
         logger.debug("Interrupt transfer: endpoint=0x\(String(endpoint, radix: 16)), direction=\(isInTransfer ? "IN" : "OUT"), bufferLength=\(bufferLength)")
-        
-        // Get interface reference (using endpoint 0 for now, will be enhanced with proper endpoint discovery)
-        guard let interface = interfaceRefs[0] else {
-            logger.error("No interface reference available for interrupt transfer")
-            throw USBRequestError.deviceNotAvailable
-        }
         
         let startTime = Date().timeIntervalSince1970
         var actualLength: UInt32 = 0
@@ -904,18 +884,12 @@ public final class IOKitUSBInterface: @unchecked Sendable {
         
         // Check if this is an IN or OUT transfer based on endpoint direction
         let isInTransfer = (endpoint & 0x80) != 0
-        guard let pipeRef = pipeReference(for: endpoint) else {
+        guard let (interface, pipeRef, _) = pipesByEndpoint[endpoint] else {
             logger.error("No pipe for endpoint 0x\(String(endpoint, radix: 16))")
             throw USBRequestError.invalidParameters
         }
         
         logger.debug("Isochronous transfer: endpoint=0x\(String(endpoint, radix: 16)), direction=\(isInTransfer ? "IN" : "OUT"), bufferLength=\(bufferLength), startFrame=\(startFrame), packets=\(numberOfPackets)")
-        
-        // Get interface reference (using endpoint 0 for now, will be enhanced with proper endpoint discovery)
-        guard let interface = interfaceRefs[0] else {
-            logger.error("No interface reference available for isochronous transfer")
-            throw USBRequestError.deviceNotAvailable
-        }
         
         let startTime = Date().timeIntervalSince1970
         var actualLength: UInt32 = 0
@@ -1080,9 +1054,9 @@ public final class IOKitUSBInterface: @unchecked Sendable {
         }
         
         // Cancel transfers on all active interface references
-        for (endpoint, interface) in interfaceRefs {
+        for (endpoint, pipe) in pipesByEndpoint {
             do {
-                try cancelTransfersOnInterface(interface, endpoint: endpoint)
+                try cancelTransfersOnInterface(pipe.interface, endpoint: endpoint)
             } catch {
                 logger.warning("Failed to cancel transfers on endpoint \(endpoint): \(error)")
                 // Continue attempting to cancel other endpoints
@@ -1102,12 +1076,7 @@ public final class IOKitUSBInterface: @unchecked Sendable {
             return
         }
         
-        // Find the interface reference for this endpoint
-        // For now, use endpoint 0 as the default interface reference
-        // In production, this would map to proper interface/endpoint relationships
-        let interfaceKey: UInt8 = 0
-        
-        guard let interface = interfaceRefs[interfaceKey] else {
+        guard let interface = pipesByEndpoint[endpoint]?.interface else {
             logger.warning("No interface reference available for endpoint 0x\(String(endpoint, radix: 16))")
             return
         }
